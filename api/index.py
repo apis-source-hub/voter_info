@@ -7,6 +7,7 @@ import base64
 import json
 import os
 import time
+import traceback
 import requests
 from flask import Flask, request, jsonify
 from cryptography.hazmat.primitives import hashes, serialization
@@ -18,6 +19,7 @@ app = Flask(__name__)
 BASE = "https://gateway-voters.eci.gov.in"
 CAPTCHA_SOLVER_URL = "https://chaptcha-murex.vercel.app/solve"
 MAX_RETRIES = 3
+DEBUG = os.environ.get("DEBUG", "1") == "1"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Mobile Safari/537.36",
@@ -47,6 +49,11 @@ PO_SLICE = PO[15:59]
 # ─────────────────────────────────────────────────────
 #  HELPERS
 # ─────────────────────────────────────────────────────
+def log(*args):
+    if DEBUG:
+        print("[voterinfo]", *args, flush=True)
+
+
 def load_pub():
     return serialization.load_pem_public_key(PUBLIC_KEY_PEM.encode())
 
@@ -54,6 +61,19 @@ def load_pub():
 def b64decode_padded(s: str) -> bytes:
     s = str(s).strip()
     return base64.b64decode(s + "=" * ((-len(s)) % 4))
+
+
+def _normalize_aes_key(raw: bytes) -> bytes:
+    """Make any key length valid for AESGCM (16/24/32)."""
+    if len(raw) in (16, 24, 32):
+        return raw
+    if len(raw) > 32:
+        return raw[:32]
+    # Pad with zeros up to the next valid size
+    for size in (16, 24, 32):
+        if len(raw) <= size:
+            return raw.ljust(size, b"\0")
+    return raw[:32]
 
 
 def encrypt_body(obj: dict) -> dict:
@@ -78,71 +98,120 @@ def encrypt_body(obj: dict) -> dict:
 
 
 def decrypt_with_po(data_b64: str):
-    raw = b64decode_padded(data_b64)
-    if len(raw) < 28:
-        return None
-    key = b64decode_padded(PO_SLICE)
-    if len(key) >= 32:
-        key = key[:32]
-    elif len(key) not in (16, 24, 32):
-        key = key.ljust(32, b"\0")[:32]
     try:
+        raw = b64decode_padded(data_b64)
+        if len(raw) < 28:
+            log("decrypt: raw too short", len(raw))
+            return None
+        key = _normalize_aes_key(b64decode_padded(PO_SLICE))
+        log("decrypt: raw_len=", len(raw), "key_len=", len(key))
         return AESGCM(key).decrypt(raw[:12], raw[12:], None)
-    except Exception:
+    except Exception as e:
+        log("decrypt failed:", repr(e))
         return None
 
 
-def solve_captcha_api(img_b64: str) -> str:
+def _extract_solver_text(data) -> str:
+    """Handle multiple possible solver response shapes."""
+    if isinstance(data, str):
+        return data.strip()
+    if not isinstance(data, dict):
+        return ""
+    if data.get("ok") is False:
+        return ""
+    for k in ("text", "result", "captcha", "solution", "answer", "value"):
+        v = data.get(k)
+        if v:
+            return str(v).strip()
+    return ""
+
+
+def solve_captcha_api(img_b64: str, length: int = None) -> str:
+    payload = {
+        "image": img_b64,
+        "charset": "alnum",
+        "min_len": 4,
+        "max_len": 8,
+    }
+    if length:
+        payload["length"] = length
     try:
-        r = requests.post(
-            CAPTCHA_SOLVER_URL,
-            json={
-                "image": img_b64,
-                "charset": "alnum",
-                "min_len": 4,
-                "max_len": 8,
-            },
-            timeout=15,
-        )
+        r = requests.post(CAPTCHA_SOLVER_URL, json=payload, timeout=20)
+        log("solver status:", r.status_code)
+        log("solver body:", r.text[:300])
         if r.status_code != 200:
             return ""
-        data = r.json()
-        if data.get("ok") and data.get("text"):
-            return str(data["text"]).strip()
-        return ""
-    except Exception:
+        try:
+            data = r.json()
+        except Exception:
+            return r.text.strip()
+        return _extract_solver_text(data)
+    except Exception as e:
+        log("solver error:", repr(e))
         return ""
 
 
 def fetch_and_solve_captcha():
+    # Step 1: fetch captcha
     try:
         r = requests.get(
             f"{BASE}/api/v1/captcha-service/getCaptcha/sir",
             headers=HEADERS,
             timeout=10,
         )
+        log("captcha fetch status:", r.status_code)
+        log("captcha fetch body[:300]:", r.text[:300])
         r.raise_for_status()
         data_b64 = r.json().get("data") or ""
-        pt = decrypt_with_po(data_b64)
-        if not pt:
-            return None, None
-        obj = json.loads(pt.decode())
-        captcha_id = obj.get("id")
-        img_b64 = obj.get("captcha") or ""
-        if "," in img_b64:
-            img_b64 = img_b64.split(",", 1)[1]
-        captcha_text = solve_captcha_api(img_b64)
-        return captcha_id, captcha_text
-    except Exception:
+    except Exception as e:
+        log("captcha fetch error:", repr(e))
         return None, None
+
+    if not data_b64:
+        log("captcha fetch: empty data field")
+        return None, None
+
+    # Step 2: decrypt
+    pt = decrypt_with_po(data_b64)
+    if not pt:
+        log("captcha decrypt failed")
+        return None, None
+
+    try:
+        obj = json.loads(pt.decode())
+    except Exception as e:
+        log("captcha JSON parse error:", repr(e), "pt[:200]:", pt[:200])
+        return None, None
+
+    captcha_id = obj.get("id")
+    img_b64 = obj.get("captcha") or ""
+    if "," in img_b64:
+        img_b64 = img_b64.split(",", 1)[1]
+    log("captcha id:", captcha_id, "img_len:", len(img_b64))
+
+    if not captcha_id or not img_b64:
+        log("captcha: missing id or image")
+        return None, None
+
+    # Step 3: solve
+    captcha_text = solve_captcha_api(img_b64)
+    if not captcha_text:
+        log("captcha solver returned empty")
+        return None, None
+
+    log("captcha solved:", captcha_text)
+    return captcha_id, captcha_text
 
 
 def search_epic(epic: str) -> dict:
     """Try up to MAX_RETRIES. Returns dict with success/data/attempts."""
+    last_error = "Failed after retries (captcha/network). Try again."
     for attempt in range(1, MAX_RETRIES + 1):
         try:
+            log(f"attempt {attempt}: fetching captcha")
             captcha_id, captcha_text = fetch_and_solve_captcha()
             if not captcha_id or not captcha_text:
+                last_error = "Captcha fetch/solve failed."
                 continue
 
             payload = {
@@ -153,17 +222,22 @@ def search_epic(epic: str) -> dict:
             }
             body = encrypt_body(payload)
 
+            log(f"attempt {attempt}: posting search")
             r = requests.post(
                 f"{BASE}/api/v1/elastic/search-by-epic-from-national-display-v1",
                 headers=HEADERS,
                 json=body,
-                timeout=12,
+                timeout=15,
             )
+            log("search status:", r.status_code)
+            log("search body[:400]:", r.text[:400])
 
             if r.status_code == 400:
+                last_error = "Search rejected (likely wrong captcha)."
                 time.sleep(0.6)
                 continue
             if r.status_code != 200:
+                last_error = f"Search HTTP {r.status_code}"
                 continue
 
             data = r.json()
@@ -179,12 +253,15 @@ def search_epic(epic: str) -> dict:
                 "error": "No record found for this EPIC number.",
             }
         except Exception as e:
+            log(f"attempt {attempt} exception:", repr(e))
+            log(traceback.format_exc())
+            last_error = f"Exception: {e}"
             continue
 
     return {
         "success": False,
         "attempts": MAX_RETRIES,
-        "error": "Failed after retries (captcha/network). Try again.",
+        "error": last_error,
     }
 
 
@@ -230,6 +307,7 @@ def home():
         "endpoints": {
             "voterinfo": "GET /voterinfo?voterid=XXXXXXXX",
             "health": "GET /health",
+            "debug": "GET /debug",
         },
     })
 
@@ -237,6 +315,64 @@ def home():
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({"ok": True, "service": "voter-info", "time": int(time.time())})
+
+
+@app.route("/debug", methods=["GET"])
+def debug():
+    """Runs the captcha pipeline once and returns the trace."""
+    trace = {}
+    try:
+        r = requests.get(
+            f"{BASE}/api/v1/captcha-service/getCaptcha/sir",
+            headers=HEADERS,
+            timeout=10,
+        )
+        trace["captcha_fetch_status"] = r.status_code
+        trace["captcha_fetch_body"] = r.text[:500]
+        data_b64 = r.json().get("data") if r.status_code == 200 else ""
+    except Exception as e:
+        return jsonify({"ok": False, "stage": "fetch", "error": repr(e)}), 502
+
+    if not data_b64:
+        return jsonify({"ok": False, "stage": "fetch", "trace": trace}), 502
+
+    pt = decrypt_with_po(data_b64)
+    if not pt:
+        trace["data_b64_len"] = len(data_b64)
+        trace["data_b64_prefix"] = data_b64[:80]
+        return jsonify({"ok": False, "stage": "decrypt", "trace": trace}), 502
+
+    try:
+        obj = json.loads(pt.decode())
+    except Exception as e:
+        return jsonify({"ok": False, "stage": "json", "error": repr(e)}), 502
+
+    captcha_id = obj.get("id")
+    img_b64 = obj.get("captcha") or ""
+    if "," in img_b64:
+        img_b64 = img_b64.split(",", 1)[1]
+    trace["captcha_id"] = captcha_id
+    trace["img_len"] = len(img_b64)
+
+    # Try solver
+    try:
+        sr = requests.post(
+            CAPTCHA_SOLVER_URL,
+            json={"image": img_b64, "charset": "alnum", "min_len": 4, "max_len": 8},
+            timeout=20,
+        )
+        trace["solver_status"] = sr.status_code
+        trace["solver_body"] = sr.text[:500]
+        try:
+            sdata = sr.json()
+        except Exception:
+            sdata = sr.text
+        text = _extract_solver_text(sdata)
+        trace["solver_text"] = text
+    except Exception as e:
+        return jsonify({"ok": False, "stage": "solver", "error": repr(e), "trace": trace}), 502
+
+    return jsonify({"ok": bool(text), "stage": "done", "trace": trace})
 
 
 @app.route("/voterinfo", methods=["GET"])
